@@ -2,9 +2,16 @@ library(readxl)
 library(readr)
 library(dplyr)
 library(stringr)
+library(readxl)
+library(readr)
+library(dplyr)
+library(stringr)
+library(forcats)
 
 # ---------- 1) Births (KIDS COUNT / LDH) ----------
 births_raw <- read_excel("Live births by race and ethnicity.xlsx", sheet = "Kidscount Export")
+
+
 
 births_18_23 <- births_raw %>%
   filter(
@@ -65,175 +72,6 @@ deaths_18_23 <- deaths_raw %>%
     # Only compute/publish parish MMR when deaths are ≥10
     publish_ok = !is.na(deaths_num) & deaths_num >= 10
   )
-# ---------- 4) Combine + compute MMR ----------
-df <- mod_proper |>
-  select(parish, parish_geoid, mod_proper_cat) |>
-  mutate(parish_fips = parish_geoid) |>  # mod_proper uses parish_geoid
-  left_join(deaths_18_23, by = "parish_fips") |>
-  left_join(
-    births_18_23 |> rename(parish = parish_name),
-    by = "parish"
-  ) |>
-  mutate(
-    mmr_2018_2023 = ifelse(
-      publish_ok & !is.na(births_2018_2023) & births_2018_2023 > 0,
-      (deaths_num / births_2018_2023) * 100000,
-      NA_real_)
-  )
-
-# ---------- 5) Top lists (as available; suppressed counties will be excluded) ----------
-
-top_full <- df |>
-  filter(mod_proper_cat == "Access to Maternity Care") |>
-  arrange(desc(mmr_2018_2023)) |>
-  select(parish, mod_proper_cat, deaths_num, births_2018_2023, mmr_2018_2023)
-
-
-top_desert <- df |>
-  filter(mod_proper_cat == "Maternity Care Desert") |>
-  arrange(desc(mmr_2018_2023)) |>
-  select(parish, mod_proper_cat, deaths_num, births_2018_2023, mmr_2018_2023)
-
-
-write_csv(top_full,   "top_full_access_mmr_2018_2023.csv")
-write_csv(top_desert, "top_desert_mmr_2018_2023.csv")
-
-# ---------- 6) Pooled comparison (answers the “full vs desert” question most reliably) ----------
-
-# --- Birth totals by access group ---
-births_by_group <- mod_proper |>
-  left_join(
-    births_18_23 |> rename(parish = parish_name),
-    by = "parish"
-  ) |>
-  filter(mod_proper_cat %in% c("Access to Maternity Care", "Maternity Care Desert")) |>
-  group_by(mod_proper_cat) |>
-  summarise(births = sum(births_2018_2023, na.rm = TRUE), .groups = "drop")
-
-deaths_by_group <- tibble::tibble(
-  mod_proper_cat = c("Access to Maternity Care", "Maternity Care Desert"),
-  deaths = c(127, 14)
-)
-
-pooled <- deaths_by_group |>
-  dplyr::left_join(births_by_group, by = "mod_proper_cat") |>
-  dplyr::mutate(
-    pooled_mmr = deaths / births * 100000,
-    reliability_flag = dplyr::if_else(deaths < 20, "Unreliable (<20 deaths)", "OK")
-  )
-
-
-pooled
-
-write_csv(pooled, "pooled_full_vs_desert_mmr_2018_2023.csv")
-
-# ---------- 7) MMR by Parish  ----------
-
-mmr_parish <- df |>
-  select(parish, mod_proper_cat, births_2018_2023, deaths_num,
-         deaths_cat_analysis, publish_ok, mmr_2018_2023) |>
-  arrange(desc(mmr_2018_2023))
-
-
-write_csv(mmr_parish, "mmr_parish_2018_2023.csv")
-
-# ---------- 8) Mapping  ----------
-library(sf)
-library(dplyr)
-library(stringr)
-library(tigris)
-library(ggplot2)
-library(scales)
-library(ggnewscale)
-
-options(tigris_use_cache = TRUE)
-
-# Ensure df has a 5-digit parish FIPS that matches TIGER GEOID (e.g., 22001)
-df <- df %>%
-  mutate(
-    parish_fips5 = case_when(
-      nchar(parish_fips) == 5 ~ parish_fips,
-      nchar(parish_fips) == 3 ~ paste0("22", str_pad(parish_fips, 3, pad = "0")),
-      TRUE ~ parish_fips
-    )
-  )
-
-la_parishes_sf <- tigris::counties(state = "LA", year = 2024, cb = TRUE, class = "sf") %>%
-  mutate(parish_fips5 = GEOID)
-
-map_df <- la_parishes_sf |>
-  left_join(df, by = "parish_fips5") |>
-  mutate(
-    mmr_plot = if_else(publish_ok, mmr_2018_2023, NA_real_),
-    access_outline = case_when(
-      mod_proper_cat == "Maternity Care Desert"      ~ "Desert",
-      mod_proper_cat == "Access to Maternity Care"   ~ "Access",
-      TRUE                                           ~ "Other"
-    )
-  )
-
-# ---------- 8)A) Map 1  ----------
-
-map_df <- map_df %>%
-  mutate(
-    low_cat = case_when(
-      deaths_cat_analysis == "0" ~ "0 deaths",
-      deaths_cat_analysis == "<10 (suppressed)" ~ "<10 deaths (suppressed)",
-      TRUE ~ NA_character_
-    )
-  )
-
-p1 <- ggplot() +
-  # 1) Base choropleth: MMR (continuous)
-  geom_sf(data = map_df, aes(fill = mmr_plot), color = "white", linewidth = 0.15) +
-  scale_fill_viridis_c(
-    option = "C",
-    labels = label_number(accuracy = 1),
-    na.value = "grey95",
-    name = "MMR\n(per 100,000\nlive births)"
-  ) +  # viridis scales are standard & readable :contentReference[oaicite:2]{index=2}
-  
-  # 2) Second fill scale: low-count categories (discrete) with legend
-  ggnewscale::new_scale_fill() +
-  geom_sf(
-    data = subset(map_df, !is.na(low_cat)),
-    aes(fill = low_cat),
-    color = "white",
-    linewidth = 0.15
-  ) +
-  scale_fill_manual(
-    values = c(
-      "0 deaths" = "grey92",
-      "<10 deaths (suppressed)" = "grey80"
-    ),
-    drop = FALSE,
-    name = "Low-count status\n(QC)"
-  ) +
-  
-  # 3) Outlines with legend
-  geom_sf(
-    data = subset(map_df, access_outline %in% c("Desert","Access")),
-    aes(color = access_outline),
-    fill = NA,
-    linewidth = 1.2
-  ) +
-  scale_color_manual(
-    values = c("Desert" = "black", "Access" = "goldenrod"),
-    name = "MOD category",
-    guide = guide_legend(override.aes = list(linewidth = 1.2))
-  ) +
-  
-  guides(
-    fill = guide_legend(order = 2),
-    color = guide_legend(order = 3)
-  ) +
-  labs(
-    title = "Louisiana MMR by parish, 2018–2023",
-    subtitle = "MMR shown where publishable; low-count categories shown for QC."
-  ) +
-  theme_void()
-
-p1
 
 
 
@@ -281,582 +119,6 @@ fqhc_pts <- st_as_sf(
 ) |>
   st_transform(5070)
 
-# ==== Join March of Dimes categories to parishes and start mapping ====
-
-library(ggplot2)
-
-library(forcats)
-library(dplyr)
-
-la_parishes_mod <- la_parishes |>
-  left_join(
-    mod |> mutate(parish_fips5 = case_when(
-      nchar(parish_fips) == 5 ~ parish_fips,
-      nchar(parish_fips) == 3 ~ paste0("22", str_pad(parish_fips, 3, pad = "0")),
-      TRUE ~ parish_fips
-    )),
-    by = c("GEOID" = "parish_fips5")
-  ) |>
-  rename(mod_access_cat = access_cat)
-
-
-
-access_colors <- c(
-  "Access to Maternity Care"   = "#2E7D32",
-  "Moderate Access to Care"    = "#F9A825",
-  "Low Access to Care"         = "#EF6C00",
-  "Maternity Care Desert"      = "#C62828"
-)
-
-city_labels <- tibble::tibble(
-  city = c("Shreveport", "Monroe", "Alexandria", "Lafayette", "Baton Rouge", "New Orleans", "Lake Charles"),
-  lon  = c(-93.7502,     -92.1193, -92.4451,     -92.0198,   -91.1403,      -90.0715,     -93.2174),
-  lat  = c( 32.5252,      32.5093,  31.3113,      30.2241,    30.4433,       29.9511,      30.2266)
-)
-
-city_sf <- st_as_sf(city_labels, coords = c("lon","lat"), crs = 4326) %>%
-  st_transform(st_crs(la_parishes_mod))
-
-
-# MAP 1: FQHCs + maternity care deserts/access categories
-library(sf)
-library(dplyr)
-library(forcats)
-library(ggplot2)
-library(ggrepel)
-
-# --- Ensure factor order (you already have this) ---
-la_parishes_mod <- la_parishes_mod %>%
-  mutate(
-    mod_access_cat = fct_relevel(
-      mod_access_cat,
-      "Access to Maternity Care",
-      "Moderate Access to Care",
-      "Low Access to Care",
-      "Maternity Care Desert"
-    )
-  )
-
-# --- Make CRS consistent ---
-la_parishes_mod <- st_transform(la_parishes_mod, 5070)
-fqhc_pts        <- st_transform(fqhc_pts, 5070)
-
-city_sf <- st_as_sf(city_labels, coords = c("lon","lat"), crs = 4326) %>%
-  st_transform(5070)
-
-# --- MANUAL OFFSETS + CALLOUTS ---
-city_df <- city_sf %>%
-  st_transform(4326) %>%
-  st_drop_geometry() %>%
-  bind_cols(as.data.frame(st_coordinates(st_transform(city_sf, 4326)))) %>%
-  rename(X0 = X, Y0 = Y) %>%
-  mutate(
-    dx = case_when(
-      city == "New Orleans"  ~  0.40,
-      city == "Baton Rouge"  ~ -0.25,
-      city == "Lafayette"    ~  0.15,
-      city == "Lake Charles" ~ -0.22,
-      city == "Shreveport"   ~ -0.22,
-      city == "Monroe"       ~  0.20,
-      city == "Alexandria"   ~ -0.22,
-      TRUE ~ 0
-    ),
-    dy = case_when(
-      city == "New Orleans"  ~ -0.15,
-      city == "Baton Rouge"  ~  0.20,
-      city == "Lafayette"    ~ -0.15,
-      city == "Lake Charles" ~ -0.12,
-      city == "Shreveport"   ~ -0.12,
-      city == "Monroe"       ~ -0.12,
-      city == "Alexandria"   ~ -0.12,
-      TRUE ~ 0
-    ),
-    X = X0 + dx,
-    Y = Y0 + dy
-  )
-
-
-la_bbox <- st_bbox(st_transform(la_parishes_mod, 4326))
-
-
-# --- Plot ---
-library(ggspatial)
-library(prettymapr)
-
-ggplot() +
-  
-  # OSM basemap tile (drawn first, underneath everything)
-  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.6) +
-  
-  annotation_north_arrow(
-    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
-    which_north = "true",
-    height = unit(1, "cm"),
-    width  = unit(1, "cm"),
-    style  = north_arrow_fancy_orienteering()  # options below
-  ) +
-  
-  
-  # Parish fills — alpha < 1 so OSM shows through subtly
-  geom_sf(
-    data = la_parishes_mod,
-    aes(fill = mod_access_cat),
-    color = "white", linewidth = 0.35,
-    alpha = 0.78
-  ) +
-  
-  # FQHC points — shape in aes() so it appears in legend
-  geom_sf(
-    data = fqhc_pts,
-    aes(shape = "FQHC site"),
-    fill = "black", color = "white",
-    stroke = 0.6, size = 1.5, alpha = 0.95
-  ) +
-  
-  # Callout lines
-  geom_segment(
-    data = city_df %>% filter(dx != 0 | dy != 0),
-    aes(x = X0, y = Y0, xend = X, yend = Y),
-    linewidth = 0.35, color = "grey20"
-  ) +
-  
-  # City labels
-  geom_label(
-    data = city_df,
-    aes(x = X, y = Y, label = city),
-    size = 3.0,
-    fontface = "bold",
-    label.size = 0,
-    label.padding = unit(0.15, "lines"),
-    fill = "white",
-    alpha = 0.8
-  ) +
-  
-  scale_fill_manual(
-    values   = access_colors,
-    na.value = "grey90",
-    name     = "Maternity care access",
-    drop     = FALSE
-  ) +
-  
-  # FQHC legend
-  scale_shape_manual(
-    values = c("FQHC site" = 21),
-    name   = "Health centers",
-    guide  = guide_legend(
-      override.aes = list(
-        fill   = "black",
-        color  = "white",
-        stroke = 0.6,
-        size   = 3.5,
-        alpha  = 1
-      )
-    )
-  ) +
-  
-  guides(
-    fill  = guide_legend(order = 1, override.aes = list(alpha = 1)),
-    shape = guide_legend(order = 2)
-  ) +
-  
-  coord_sf(
-    datum = NA,
-    xlim = c(la_bbox["xmin"] - 1.0, la_bbox["xmax"] + 0.5),
-    ylim = c(la_bbox["ymin"] - 0.5, la_bbox["ymax"] + 0.5),
-    crs = 4326
-  ) +
-  
-  labs(
-    title    = "Maternity Care Access in Louisiana",
-    subtitle = "Parish access classification (updated Feb 2026 data) with FQHC site locations (HRSA)",
-    caption  = "Dots show FQHC sites (grantees only).\nSources: LDH Feb 2026 hospital list, NPPES Feb 2026, ACS 2024; HRSA HCSD; © OpenStreetMap contributors."
-  ) +
-  
-  theme_void(base_size = 12) +
-  theme(
-    legend.position   = "right",
-    legend.title      = element_text(size = 11, face = "bold"),
-    legend.text       = element_text(size = 10),
-    legend.spacing.y  = unit(0.3, "cm"),
-    plot.title        = element_text(size = 16, face = "bold", margin = margin(b = 4)),
-    plot.subtitle     = element_text(size = 11, margin = margin(b = 10)),
-    plot.caption      = element_text(size = 9, color = "grey30", margin = margin(t = 10)),
-    plot.margin       = margin(12, 12, 12, 12),
-    plot.background   = element_rect(fill = "white", color = NA)
-  )
-
-# MAP 2 Maternity Care Access in LA
-
-library(dplyr)
-library(sf)
-library(ggplot2)
-library(ggspatial)
-library(units)
-
-full_access_level <- "Access to Maternity Care"
-
-la_parishes_mod2 <- la_parishes_mod %>%
-  mutate(
-    access_highlight = if_else(mod_access_cat == full_access_level,
-                               full_access_level,
-                               "Other parishes"),
-    access_highlight = factor(access_highlight,
-                              levels = c(full_access_level, "Other parishes"))
-  )
-
-highlight_colors <- c(
-  "Access to Maternity Care" = access_colors[["Access to Maternity Care"]],
-  "Other parishes"           = "grey70"
-)
-
-# Fix: coerce NA in_full_access to FALSE so no points are silently dropped
-fqhc_tagged <- st_join(fqhc_pts, la_parishes_mod %>% select(mod_access_cat), left = TRUE) %>%
-  mutate(
-    in_full_access = !is.na(mod_access_cat) & mod_access_cat == full_access_level,
-    dot_alpha      = if_else(in_full_access, 0.95, 0.45)
-  )
-
-la_state_outline <- st_union(la_parishes_mod2)
-
-# Bounding box in 4326 (same as Map 1)
-la_bbox <- st_bbox(st_transform(la_parishes_mod2, 4326))
-
-ggplot() +
-  
-  # OSM basemap
-  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.6) +
-  
-  annotation_north_arrow(
-    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
-    which_north = "true",
-    height = unit(1, "cm"),
-    width  = unit(1, "cm"),
-    style  = north_arrow_fancy_orienteering()  # options below
-  ) +
-  
-  # Parish fills
-  geom_sf(
-    data = la_parishes_mod2,
-    aes(fill = access_highlight),
-    color = "grey40", linewidth = 0.35,
-    alpha = 0.82
-  ) +
-  
-  # State outline
-  geom_sf(
-    data = la_state_outline,
-    fill = NA, color = "grey20", linewidth = 0.7
-  ) +
-  
-  # Thicker border on full-access parishes to highlight them
-  geom_sf(
-    data = la_parishes_mod2 %>% filter(access_highlight == full_access_level),
-    fill = NA, color = "grey10", linewidth = 0.7
-  ) +
-  
-  # FQHC points — shape in aes() for legend; alpha varies by access category
-  geom_sf(
-    data    = fqhc_tagged %>% arrange(in_full_access),  # draw dim points first
-    aes(shape = "FQHC site", alpha = dot_alpha),
-    fill    = "black", color = "white",
-    stroke  = 0.6, size = 1.5
-  ) +
-  
-  # City callout lines
-  geom_segment(
-    data = city_df %>% filter(dx != 0 | dy != 0),
-    aes(x = X0, y = Y0, xend = X, yend = Y),
-    linewidth = 0.35, color = "grey20"
-  ) +
-  
-  # City labels
-  geom_label(
-    data = city_df,
-    aes(x = X, y = Y, label = city),
-    size = 3.0, fontface = "bold",
-    label.size = 0, label.padding = unit(0.15, "lines"),
-    fill = "white", alpha = 0.8
-  ) +
-  
-  scale_fill_manual(
-    values   = highlight_colors,
-    limits   = names(highlight_colors),
-    breaks   = names(highlight_colors),
-    drop     = FALSE,
-    name     = "Maternity care access",
-    na.value = "grey90"
-  ) +
-  
-  scale_shape_manual(
-    values = c("FQHC site" = 21),
-    name   = "Health centers",
-    guide  = guide_legend(
-      override.aes = list(
-        shape  = 21,
-        fill   = "black",
-        color  = "white",
-        stroke = 0.6,
-        size   = 3.5,
-        alpha  = 1
-      )
-    )
-  ) +
-  
-  # Hide the alpha scale from legend
-  scale_alpha_identity(guide = "none") +
-  
-  guides(
-    fill  = guide_legend(order = 1, override.aes = list(alpha = 1, shape = NA)),
-    shape = guide_legend(order = 2)
-  ) +
-  
-  coord_sf(
-    datum = NA,
-    xlim  = c(la_bbox["xmin"] - 1.0, la_bbox["xmax"] + 0.5),
-    ylim  = c(la_bbox["ymin"] - 0.5, la_bbox["ymax"] + 0.5),
-    crs   = 4326
-  ) +
-  
-  labs(
-    title    = "FQHC Sites and Full-Access Parishes in Louisiana",
-    subtitle = 'Highlighted parishes are classified as "Access to Maternity Care" (updated Feb 2026 analysis). Dots show FQHC sites (HRSA).',
-    caption  = "Brighter dots fall within full-access parishes; dimmed dots fall outside.\nSources: LDH Feb 2026, NPPES Feb 2026, ACS 2024; HRSA HCSD; © OpenStreetMap contributors."  ) +
-  
-  theme_void(base_size = 12) +
-  theme(
-    legend.position   = "right",
-    legend.box        = "vertical",
-    legend.title      = element_text(size = 11, face = "bold"),
-    legend.text       = element_text(size = 10),
-    legend.spacing.y  = unit(0.3, "cm"),
-    plot.title        = element_text(size = 16, face = "bold", margin = margin(b = 4)),
-    plot.subtitle     = element_text(size = 11, margin = margin(b = 10)),
-    plot.caption      = element_text(size = 9, color = "grey30", margin = margin(t = 10)),
-    plot.margin       = margin(12, 12, 12, 12),
-    plot.background   = element_rect(fill = "white", color = NA)
-  )
-
-# ==== Regions cross-reference map (FQHC + deserts + maternal mortality) ====
-
-
-norm_parish <- function(x) {
-  x %>%
-    str_to_upper() %>%
-    str_squish() %>%
-    str_replace_all("^SAINT\\s+", "ST ") %>%
-    str_replace_all("^ST\\.?\\s*", "ST ") %>%
-    str_replace_all("[^A-Z0-9]", "")
-}
-
-# === Build LDH region ===
-
-region_lookup <- tribble(
-  ~region, ~parish,
-  1, "JEFFERSON", 1, "ORLEANS", 1, "PLAQUEMINES", 1, "ST. BERNARD",
-  2, "ASCENSION", 2, "EAST BATON ROUGE", 2, "EAST FELICIANA", 2, "IBERVILLE", 2, "POINTE COUPEE", 2, "WEST BATON ROUGE", 2, "WEST FELICIANA",
-  3, "ASSUMPTION", 3, "LAFOURCHE", 3, "ST. CHARLES", 3, "ST. JAMES", 3, "ST. JOHN THE BAPTIST", 3, "TERREBONNE",
-  4, "ACADIA", 4, "EVANGELINE", 4, "IBERIA", 4, "LAFAYETTE", 4, "ST. LANDRY", 4, "ST. MARTIN", 4, "VERMILION",
-  5, "ALLEN", 5, "BEAUREGARD", 5, "CALCASIEU", 5, "CAMERON", 5, "JEFFERSON DAVIS",
-  6, "AVOYELLES", 6, "CATAHOULA", 6, "CONCORDIA", 6, "GRANT", 6, "LASALLE", 6, "RAPIDES", 6, "VERNON", 6, "WINN",
-  7, "BIENVILLE", 7, "BOSSIER", 7, "CADDO", 7, "CLAIBORNE", 7, "DESOTO", 7, "NATCHITOCHES", 7, "RED RIVER", 7, "SABINE", 7, "WEBSTER",
-  8, "CALDWELL", 8, "EAST CARROLL", 8, "FRANKLIN", 8, "JACKSON", 8, "LINCOLN", 8, "MADISON", 8, "MOREHOUSE", 8, "OUACHITA", 8, "RICHLAND", 8, "TENSAS", 8, "UNION", 8, "WEST CARROLL",
-  9, "LIVINGSTON", 9, "ST. HELENA", 9, "ST. TAMMANY", 9, "TANGIPAHOA", 9, "WASHINGTON"
-)
-
-# Fix 1: use NAME (from TIGER) not parish.x (artifact of old broken join)
-la_parishes_mod_fix <- la_parishes_mod |>
-  mutate(parish = str_to_upper(str_squish(NAME)))
-
-la_parishes_mod_fix2 <- la_parishes_mod_fix %>%
-  mutate(parish_key = norm_parish(parish))
-
-region_lookup_fix <- region_lookup |>
-  mutate(parish = str_to_upper(str_squish(parish)))
-
-region_lookup_fix2 <- region_lookup_fix %>%
-  mutate(parish_key = norm_parish(parish)) %>%
-  add_row(
-    parish     = "ST. MARY",
-    parish_key = norm_parish("ST. MARY"),
-    region     = 3
-  )
-
-# Fix 2: build la_regions in 4326 to match OSM tile requirement
-la_regions <- la_parishes_mod_fix2 %>%
-  st_transform(4326) %>%
-  left_join(region_lookup_fix2 %>% select(parish_key, region), by = "parish_key") %>%
-  group_by(region) %>%
-  summarise(geometry = st_union(geometry), .groups = "drop")
-
-# QA: confirm no unmatched parishes
-unmatched_check <- la_parishes_mod_fix2 %>%
-  st_drop_geometry() %>%
-  left_join(region_lookup_fix2 %>% select(parish_key, region), by = "parish_key") %>%
-  filter(is.na(region)) %>%
-  distinct(parish)
-
-if (nrow(unmatched_check) > 0) {
-  cat("WARNING: unmatched parishes:\n")
-  print(unmatched_check)
-} else {
-  cat("Parish-region join: all matched ✓\n")
-}
-
-# CRS check
-if (st_crs(fqhc_pts) != st_crs(la_regions)) {
-  cat("Reprojecting fqhc_pts to match la_regions\n")
-  fqhc_pts <- st_transform(fqhc_pts, st_crs(la_regions))
-}
-
-# Reproject explicitly for the region join/map block
-fqhc_pts_4326 <- st_transform(fqhc_pts, 4326)
-
-# (a) FQHC sites per region
-fqhc_by_region <- st_join(fqhc_pts_4326, la_regions, join = st_within) |>
-  st_drop_geometry() |>
-  count(region, name = "fqhc_sites")
-
-# (b) access category counts per region
-access_by_region <- la_parishes |>
-  st_drop_geometry() |>
-  transmute(
-    parish = str_to_upper(str_squish(NAME)),
-    parish_key = norm_parish(parish)
-  ) |>
-  left_join(
-    mod_proper |>
-      transmute(
-        parish,
-        parish_key = norm_parish(parish),
-        mod_proper_cat
-      ),
-    by = "parish_key"
-  ) |>
-  left_join(
-    region_lookup_fix2 |>
-      select(parish_key, region),
-    by = "parish_key"
-  ) |>
-  group_by(region) |>
-  summarise(
-    n_parishes = n(),
-    n_desert   = sum(mod_proper_cat == "Maternity Care Desert",    na.rm = TRUE),
-    n_full     = sum(mod_proper_cat == "Access to Maternity Care", na.rm = TRUE),
-    n_moderate = sum(mod_proper_cat == "Moderate Access to Care",  na.rm = TRUE),
-    n_low      = sum(mod_proper_cat == "Low Access to Care",       na.rm = TRUE),
-    .groups    = "drop"
-  )
-
-# (c) LDH Region Pregnancy-Associated Mortality (2017–2019 report, Table X)
-mmr_region <- tibble(
-  region           = 1:9,
-  pamr_2017_2019   = c(100.8, 110.0, 141.6,  74.0, 92.9, 83.5, 84.3,  99.7, 128.2),
-  deaths_2017_2019 = c(   34,    29,    21,    18,   12,   10,   17,    13,    28)
-)
-
-region_map_df <- la_regions |>
-  left_join(fqhc_by_region,  by = "region") |>
-  mutate(fqhc_sites = tidyr::replace_na(fqhc_sites, 0)) |>
-  left_join(access_by_region, by = "region") |>
-  left_join(mmr_region,       by = "region")
-
-# Fix 4: use st_point_on_surface for label anchors (more reliable than centroid
-
-region_names <- tibble::tibble(
-  region = 1:9,
-  region_name = c("New Orleans", "Baton Rouge", "Houma", "Lafayette",
-                  "Lake Charles", "Alexandria", "Shreveport", "Monroe", "Hammond/Slidell")
-)
-
-# for coastal/irregular Louisiana regions)
-region_anchor <- region_map_df %>%
-  st_point_on_surface()
-
-region_labels <- region_anchor %>%
-  bind_cols(
-    st_coordinates(region_anchor) %>%
-      as.data.frame() %>%
-      rename(label_x = X, label_y = Y)
-  ) %>%
-  st_drop_geometry() %>%
-  left_join(region_names, by = "region") %>%
-  mutate(label = paste0(
-    "R", region, " — ", region_name,
-    "\nFQHC: ", fqhc_sites,
-    "\nDeserts: ", n_desert, "/", n_parishes,
-    "\nPAMR: ", round(pamr_2017_2019, 1)
-  ))
-
-
-# Bounding box
-la_bbox_r <- st_bbox(la_regions)
-
-# ==== Plot ====
-ggplot() +
-  
-  # OSM basemap
-  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.55) +
-  
-  annotation_north_arrow(
-    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
-    which_north = "true",
-    height = unit(1, "cm"),
-    width  = unit(1, "cm"),
-    style  = north_arrow_fancy_orienteering()  # options below
-  ) +
-  
-  # Region choropleth — PAMR fill
-  geom_sf(
-    data = region_map_df,
-    aes(fill = pamr_2017_2019),
-    color = "white", linewidth = 0.5,
-    alpha = 0.82
-  ) +
-  
-  # Region labels
-  geom_label(
-    data = region_labels,
-    aes(x = label_x, y = label_y, label = label),
-    size = 2.6,
-    fontface = "bold",
-    label.size = 0,
-    label.padding = unit(0.18, "lines"),
-    fill = "white",
-    alpha = 0.75,
-    lineheight = 0.95
-  ) +
-  
-  scale_fill_distiller(
-    palette  = "YlOrRd",
-    direction = 1,
-    name     = "PAMR per 100,000\nlive births\n(2017–2019)",
-    labels   = scales::label_number(accuracy = 0.1)
-  ) +
-  
-  coord_sf(
-    datum = NA,
-    xlim  = c(la_bbox_r["xmin"] - 1.0, la_bbox_r["xmax"] + 0.5),
-    ylim  = c(la_bbox_r["ymin"] - 0.5, la_bbox_r["ymax"] + 0.5),
-    crs   = 4326
-  ) +
-  
-  labs(
-    title    = "Louisiana OPH Regions: Pregnancy-Associated Mortality, FQHC Sites & Maternity Deserts",
-    subtitle = "PAMR = pregnancy-associated mortality rate. Labels show region number, FQHC site count, desert parishes, and PAMR.",
-    caption  = "PAMR source: LDH Pregnancy-Associated Mortality Review 2017–2019.\nFQHC source: HRSA Health Center Service Delivery Sites (grantees only).\nAccess categories: March of Dimes PeriStats. © OpenStreetMap contributors."
-  ) +
-  
-  theme_void(base_size = 12) +
-  theme(
-    legend.position  = "right",
-    legend.title     = element_text(size = 10, face = "bold"),
-    legend.text      = element_text(size = 9),
-    plot.title       = element_text(size = 14, face = "bold", margin = margin(b = 4)),
-    plot.subtitle    = element_text(size = 10, margin = margin(b = 10)),
-    plot.caption     = element_text(size = 8, color = "grey30", margin = margin(t = 10)),
-    plot.margin      = margin(12, 12, 12, 12),
-    plot.background  = element_rect(fill = "white", color = NA)
-  )
 
 # =============================================================================
 # Louisiana: Distance to Birthing Hospital (Population-Weighted, by Parish)
@@ -1712,7 +974,6 @@ triage_colors <- c(
   "Crisis: Desert + 60+ min drive"               = "#67000d",  # darkest red
   "High concern: Desert + 30-59 min drive"        = "#d73027",  # red
   "Desert but proximate (< 30 min)"               = "#f46d43",  # orange
-  "Hidden gap: Full/partial access + 60+ min drive" = "#984ea3", # purple — hidden problem
   "Moderate concern: Access + 30-59 min drive"    = "#fee090",  # yellow
   "Adequate: Access + < 30 min drive"             = "#4575b4"   # blue
 )
@@ -1962,7 +1223,9 @@ parish_threshold_births <- tract_threshold_births |>
     pct_over_30min     = round(births_over_30min / total_births * 100, 1),
     pct_over_60min     = round(births_over_60min / total_births * 100, 1),
     pct_over_30mi      = round(births_over_30mi  / total_births * 100, 1),
-    avg_minutes        = weighted.mean(min_minutes, w = births, na.rm = TRUE),
+    avg_minutes = if (
+      sum(!is.na(min_minutes) & !is.na(births) & births > 0) == 0
+    ) NA_real_ else weighted.mean(min_minutes, w = births, na.rm = TRUE),
     .groups            = "drop"
   ) |>
   arrange(desc(pct_over_30min))
@@ -2025,9 +1288,6 @@ double_burden_births <- parish_threshold_births |>
     by = "parish"
   ) |>
   mutate(
-    # Use MOD desert designation as base
-    # Override: zero providers AND zero hospitals forces desert
-    # regardless of MOD vintage — these are unambiguous deserts
     is_desert = access_cat == "Maternity Care Desert" |
       (no_providers & no_hospital),
     is_long     = avg_minutes >= 60,
@@ -2180,11 +1440,11 @@ p_double_births <- ggplot() +
   
   labs(
     title    = "Maternity Care Access Triage: Louisiana Parishes",
-    subtitle = "Five-category triage combining our access classification (LDH/NPPES/ACS 2024-2026) and drive time",
+    subtitle = "Births-weighted six-category triage combining updated parish access classification and drive time",
     caption  = paste0(
-      "Travel time: OSRM routing, population-weighted by women 19-44 (ACS 2024).\n",
-      "Hospital list: LDH OB facility list (Feb 2026). Access classification: LDH Feb 2026 hospitals + ",
-      "NPPES Feb 2026 providers + ACS 2024 uninsured (methodology adapted from MOD PeriStats framework).\n",
+      "Travel time: OSRM routing, births-weighted using ACS 2024 tract-level births.\n",
+      "Access classification: LDH February 2026 birthing hospitals + ",
+      "NPPES February 2026 independent obstetric clinicians + ACS 2024 uninsured rates.\n",
       "FQHC sites: HRSA Health Center Service Delivery Sites. © OpenStreetMap contributors."
     )
   ) +
@@ -2207,11 +1467,7 @@ p_double_births
 ggsave("maternity_access_triage_map_births.pdf",
        p_double_births, width = 13, height = 9, device = cairo_pdf)
 
-double_burden_births_keyed <- double_burden_births |>
-  mutate(parish_key = norm_parish(parish))
 
-fqhc_triage_keyed <- fqhc_triage |>
-  mutate(parish_key = norm_parish(parish))
 
 # =============================================================================
 # FQHCs per triage category — infrastructure leverage analysis
@@ -2229,6 +1485,12 @@ fqhc_triage <- st_join(
   join = st_within
 ) |>
   st_drop_geometry()
+
+double_burden_births_keyed <- double_burden_births |>
+  mutate(parish_key = norm_parish(parish))
+
+fqhc_triage_keyed <- fqhc_triage |>
+  mutate(parish_key = norm_parish(parish))
 
 # -----------------------------------------------------------------------------
 # 2. FQHCs per triage category
@@ -2416,8 +1678,9 @@ high_concern_detail <- high_concern_parishes |>
 
 write_csv(high_concern_detail, "fqhc_high_concern_parishes_detail.csv")
 
-# Save hidden gap detail
-write_csv(hidden_detail, "fqhc_hidden_gap_parishes_detail.csv")
+if (exists("hidden_detail")) {
+  write_csv(hidden_detail, "fqhc_hidden_gap_parishes_detail.csv")
+}
 
 cat("=== Files saved ===\n")
 cat("fqhc_by_triage_category.csv\n")
@@ -3405,7 +2668,6 @@ triage_colors_v2 <- c(
   "Crisis: Desert + 60+ min drive"                  = "#67000d",  # deep red
   "High concern: Desert + 30-59 min drive"           = "#d73027",  # red
   "Desert but proximate (< 30 min)"                  = "#f46d43",  # orange
-  "Hidden gap: Full/partial access + 60+ min drive"  = "#7b2d8b",  # purple
   "Moderate concern: Access + 30-59 min drive"       = "#fee090",  # yellow
   "Adequate: Access + < 30 min drive"                = "#4575b4"   # blue
 )
@@ -3708,16 +2970,22 @@ hosp_geo_clean |>
   count(parish, name = "hosp_count") |>
   arrange(desc(hosp_count))
 
+clinician_ratio_clean <- clinician_ratio_clean |>
+  mutate(parish = str_to_upper(str_squish(parish)))
+
+hosp_count_parish <- hosp_count_parish |>
+  mutate(parish = str_to_upper(str_squish(parish)))
+
+uninsured_parish <- uninsured_parish |>
+  mutate(parish = str_to_upper(str_squish(parish)))
+
 # =============================================================================
 # Step 2: Assemble full three-dimension MOD-equivalent classification
 # =============================================================================
 
 mod_proper <- clinician_ratio_clean |>
-  # Join hospital counts first
   left_join(hosp_count_parish, by = "parish") |>
   mutate(hosp_count = coalesce(hosp_count, 0L)) |>
-  
-  # Join uninsured rates
   left_join(
     uninsured_parish |> select(parish, pct_uninsured, high_uninsured),
     by = "parish"
@@ -3726,34 +2994,30 @@ mod_proper <- clinician_ratio_clean |>
     pct_uninsured  = coalesce(pct_uninsured, 0),
     high_uninsured = coalesce(high_uninsured, FALSE),
     
-    # MOD three dimensions
     no_hospital         = hosp_count == 0,
     few_hospitals       = hosp_count <= 1,
     adequate_hospitals  = hosp_count >= 2,
     low_clinicians      = providers_per_10k_births < 60,
     adequate_clinicians = providers_per_10k_births >= 60,
     
-    # MOD desert
     is_mod_desert = no_hospital & no_providers,
     
-    # count low-access conditions
-    n_low_conditions = as.integer(few_hospitals) +
+    n_low_conditions =
+      as.integer(few_hospitals) +
       as.integer(low_clinicians) +
       as.integer(high_uninsured),
     
-    # full access
-    is_mod_full = adequate_hospitals | adequate_clinicians,
+    is_mod_full = adequate_hospitals & adequate_clinicians,
     
     mod_proper_cat = case_when(
       is_mod_desert                        ~ "Maternity Care Desert",
       is_mod_full & !high_uninsured        ~ "Access to Maternity Care",
       is_mod_full & high_uninsured         ~ "Moderate Access to Care",
-      !is_mod_full & n_low_conditions == 1 ~ "Moderate Access to Care",
       !is_mod_full & n_low_conditions >= 2 ~ "Low Access to Care",
-      TRUE                                 ~ "Low Access to Care"
+      TRUE                                 ~ "Moderate Access to Care"
     ),
     
-    mod_proper_cat = fct_relevel(
+    mod_proper_cat = forcats::fct_relevel(
       mod_proper_cat,
       "Access to Maternity Care",
       "Moderate Access to Care",
@@ -3801,6 +3065,655 @@ write_csv(
 )
 
 cat("\nSaved: mod_proper_classification_by_parish.csv\n")
+
+
+# ==== Join March of Dimes categories to parishes and start mapping ====
+
+library(ggplot2)
+
+library(forcats)
+library(dplyr)
+
+la_parishes_mod <- la_parishes |>
+  left_join(
+    mod_proper |>
+      transmute(
+        parish_geoid,
+        mod_access_cat = as.character(mod_proper_cat)
+      ),
+    by = c("GEOID" = "parish_geoid")
+  )
+
+
+
+access_colors <- c(
+  "Access to Maternity Care"   = "#2E7D32",
+  "Moderate Access to Care"    = "#F9A825",
+  "Low Access to Care"         = "#EF6C00",
+  "Maternity Care Desert"      = "#C62828"
+)
+
+city_labels <- tibble::tibble(
+  city = c("Shreveport", "Monroe", "Alexandria", "Lafayette", "Baton Rouge", "New Orleans", "Lake Charles"),
+  lon  = c(-93.7502,     -92.1193, -92.4451,     -92.0198,   -91.1403,      -90.0715,     -93.2174),
+  lat  = c( 32.5252,      32.5093,  31.3113,      30.2241,    30.4433,       29.9511,      30.2266)
+)
+
+city_sf <- st_as_sf(city_labels, coords = c("lon","lat"), crs = 4326) %>%
+  st_transform(st_crs(la_parishes_mod))
+
+
+# MAP 1: FQHCs + maternity care deserts/access categories
+library(sf)
+library(dplyr)
+library(forcats)
+library(ggplot2)
+library(ggrepel)
+
+# --- Ensure factor order (you already have this) ---
+la_parishes_mod <- la_parishes_mod %>%
+  mutate(
+    mod_access_cat = fct_relevel(
+      mod_access_cat,
+      "Access to Maternity Care",
+      "Moderate Access to Care",
+      "Low Access to Care",
+      "Maternity Care Desert"
+    )
+  )
+
+# --- Make CRS consistent ---
+la_parishes_mod <- st_transform(la_parishes_mod, 5070)
+fqhc_pts        <- st_transform(fqhc_pts, 5070)
+
+city_sf <- st_as_sf(city_labels, coords = c("lon","lat"), crs = 4326) %>%
+  st_transform(5070)
+
+# --- MANUAL OFFSETS + CALLOUTS ---
+city_df <- city_sf %>%
+  st_transform(4326) %>%
+  st_drop_geometry() %>%
+  bind_cols(as.data.frame(st_coordinates(st_transform(city_sf, 4326)))) %>%
+  rename(X0 = X, Y0 = Y) %>%
+  mutate(
+    dx = case_when(
+      city == "New Orleans"  ~  0.40,
+      city == "Baton Rouge"  ~ -0.25,
+      city == "Lafayette"    ~  0.15,
+      city == "Lake Charles" ~ -0.22,
+      city == "Shreveport"   ~ -0.22,
+      city == "Monroe"       ~  0.20,
+      city == "Alexandria"   ~ -0.22,
+      TRUE ~ 0
+    ),
+    dy = case_when(
+      city == "New Orleans"  ~ -0.15,
+      city == "Baton Rouge"  ~  0.20,
+      city == "Lafayette"    ~ -0.15,
+      city == "Lake Charles" ~ -0.12,
+      city == "Shreveport"   ~ -0.12,
+      city == "Monroe"       ~ -0.12,
+      city == "Alexandria"   ~ -0.12,
+      TRUE ~ 0
+    ),
+    X = X0 + dx,
+    Y = Y0 + dy
+  )
+
+
+la_bbox <- st_bbox(st_transform(la_parishes_mod, 4326))
+
+
+# --- Plot ---
+library(ggspatial)
+library(prettymapr)
+
+ggplot() +
+  
+  # OSM basemap tile (drawn first, underneath everything)
+  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.6) +
+  
+  annotation_north_arrow(
+    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
+    which_north = "true",
+    height = unit(1, "cm"),
+    width  = unit(1, "cm"),
+    style  = north_arrow_fancy_orienteering()  # options below
+  ) +
+  
+  
+  # Parish fills — alpha < 1 so OSM shows through subtly
+  geom_sf(
+    data = la_parishes_mod,
+    aes(fill = mod_access_cat),
+    color = "white", linewidth = 0.35,
+    alpha = 0.78
+  ) +
+  
+  # FQHC points — shape in aes() so it appears in legend
+  geom_sf(
+    data = fqhc_pts,
+    aes(shape = "FQHC site"),
+    fill = "black", color = "white",
+    stroke = 0.6, size = 1.5, alpha = 0.95
+  ) +
+  
+  # Callout lines
+  geom_segment(
+    data = city_df %>% filter(dx != 0 | dy != 0),
+    aes(x = X0, y = Y0, xend = X, yend = Y),
+    linewidth = 0.35, color = "grey20"
+  ) +
+  
+  # City labels
+  geom_label(
+    data = city_df,
+    aes(x = X, y = Y, label = city),
+    size = 3.0,
+    fontface = "bold",
+    label.size = 0,
+    label.padding = unit(0.15, "lines"),
+    fill = "white",
+    alpha = 0.8
+  ) +
+  
+  scale_fill_manual(
+    values   = access_colors,
+    na.value = "grey90",
+    name     = "Maternity care access",
+    drop     = FALSE
+  ) +
+  
+  # FQHC legend
+  scale_shape_manual(
+    values = c("FQHC site" = 21),
+    name   = "Health centers",
+    guide  = guide_legend(
+      override.aes = list(
+        fill   = "black",
+        color  = "white",
+        stroke = 0.6,
+        size   = 3.5,
+        alpha  = 1
+      )
+    )
+  ) +
+  
+  guides(
+    fill  = guide_legend(order = 1, override.aes = list(alpha = 1)),
+    shape = guide_legend(order = 2)
+  ) +
+  
+  coord_sf(
+    datum = NA,
+    xlim = c(la_bbox["xmin"] - 1.0, la_bbox["xmax"] + 0.5),
+    ylim = c(la_bbox["ymin"] - 0.5, la_bbox["ymax"] + 0.5),
+    crs = 4326
+  ) +
+  
+  labs(
+    title    = "Maternity Care Access in Louisiana",
+    subtitle = "Updated parish maternity access classification with FQHC site locations (HRSA)",
+    caption  = "Access categories reflect the hospital-provider-insurance framework built from LDH Feb 2026 hospitals, NPPES Feb 2026 clinicians, and ACS 2024 uninsured rates.
+    \nDots show FQHC sites (grantees only). FQHC source: HRSA HCSD; © OpenStreetMap contributors."  ) +
+  theme_void(base_size = 12) +
+  theme(
+    legend.position   = "right",
+    legend.title      = element_text(size = 11, face = "bold"),
+    legend.text       = element_text(size = 10),
+    legend.spacing.y  = unit(0.3, "cm"),
+    plot.title        = element_text(size = 16, face = "bold", margin = margin(b = 4)),
+    plot.subtitle     = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption      = element_text(size = 9, color = "grey30", margin = margin(t = 10)),
+    plot.margin       = margin(12, 12, 12, 12),
+    plot.background   = element_rect(fill = "white", color = NA)
+  )
+
+# MAP 2 Maternity Care Access in LA
+
+library(dplyr)
+library(sf)
+library(ggplot2)
+library(ggspatial)
+library(units)
+
+full_access_level <- "Access to Maternity Care"
+
+la_parishes_mod2 <- la_parishes_mod %>%
+  mutate(
+    access_highlight = if_else(mod_access_cat == full_access_level,
+                               full_access_level,
+                               "Other parishes"),
+    access_highlight = factor(access_highlight,
+                              levels = c(full_access_level, "Other parishes"))
+  )
+
+highlight_colors <- c(
+  "Access to Maternity Care" = access_colors[["Access to Maternity Care"]],
+  "Other parishes"           = "grey70"
+)
+
+# Fix: coerce NA in_full_access to FALSE so no points are silently dropped
+fqhc_tagged <- st_join(fqhc_pts, la_parishes_mod %>% select(mod_access_cat), left = TRUE) %>%
+  mutate(
+    in_full_access = !is.na(mod_access_cat) & mod_access_cat == full_access_level,
+    dot_alpha      = if_else(in_full_access, 0.95, 0.45)
+  )
+
+la_state_outline <- st_union(la_parishes_mod2)
+
+# Bounding box in 4326 (same as Map 1)
+la_bbox <- st_bbox(st_transform(la_parishes_mod2, 4326))
+
+ggplot() +
+  
+  # OSM basemap
+  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.6) +
+  
+  annotation_north_arrow(
+    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
+    which_north = "true",
+    height = unit(1, "cm"),
+    width  = unit(1, "cm"),
+    style  = north_arrow_fancy_orienteering()  # options below
+  ) +
+  
+  # Parish fills
+  geom_sf(
+    data = la_parishes_mod2,
+    aes(fill = access_highlight),
+    color = "grey40", linewidth = 0.35,
+    alpha = 0.82
+  ) +
+  
+  # State outline
+  geom_sf(
+    data = la_state_outline,
+    fill = NA, color = "grey20", linewidth = 0.7
+  ) +
+  
+  # Thicker border on full-access parishes to highlight them
+  geom_sf(
+    data = la_parishes_mod2 %>% filter(access_highlight == full_access_level),
+    fill = NA, color = "grey10", linewidth = 0.7
+  ) +
+  
+  # FQHC points — shape in aes() for legend; alpha varies by access category
+  geom_sf(
+    data    = fqhc_tagged %>% arrange(in_full_access),  # draw dim points first
+    aes(shape = "FQHC site", alpha = dot_alpha),
+    fill    = "black", color = "white",
+    stroke  = 0.6, size = 1.5
+  ) +
+  
+  # City callout lines
+  geom_segment(
+    data = city_df %>% filter(dx != 0 | dy != 0),
+    aes(x = X0, y = Y0, xend = X, yend = Y),
+    linewidth = 0.35, color = "grey20"
+  ) +
+  
+  # City labels
+  geom_label(
+    data = city_df,
+    aes(x = X, y = Y, label = city),
+    size = 3.0, fontface = "bold",
+    label.size = 0, label.padding = unit(0.15, "lines"),
+    fill = "white", alpha = 0.8
+  ) +
+  
+  scale_fill_manual(
+    values   = highlight_colors,
+    limits   = names(highlight_colors),
+    breaks   = names(highlight_colors),
+    drop     = FALSE,
+    name     = "Maternity care access",
+    na.value = "grey90"
+  ) +
+  
+  scale_shape_manual(
+    values = c("FQHC site" = 21),
+    name   = "Health centers",
+    guide  = guide_legend(
+      override.aes = list(
+        shape  = 21,
+        fill   = "black",
+        color  = "white",
+        stroke = 0.6,
+        size   = 3.5,
+        alpha  = 1
+      )
+    )
+  ) +
+  
+  # Hide the alpha scale from legend
+  scale_alpha_identity(guide = "none") +
+  
+  guides(
+    fill  = guide_legend(order = 1, override.aes = list(alpha = 1, shape = NA)),
+    shape = guide_legend(order = 2)
+  ) +
+  
+  coord_sf(
+    datum = NA,
+    xlim  = c(la_bbox["xmin"] - 1.0, la_bbox["xmax"] + 0.5),
+    ylim  = c(la_bbox["ymin"] - 0.5, la_bbox["ymax"] + 0.5),
+    crs   = 4326
+  ) +
+  
+  labs(
+    title    = "FQHC Sites and Full-Access Parishes in Louisiana",
+    subtitle = 'Highlighted parishes are classified as "Access to Maternity Care" under the updated hospital-provider-insurance framework. Dots show FQHC sites (HRSA).',
+    caption  = "Brighter dots fall within full-access parishes; dimmed dots fall outside.
+    \nAccess categories reflect LDH Feb 2026 hospitals, NPPES Feb 2026 clinicians, and ACS 2024 uninsured rates. FQHC source: HRSA HCSD; © OpenStreetMap contributors.") +  
+  
+  theme_void(base_size = 12) +
+  theme(
+    legend.position   = "right",
+    legend.box        = "vertical",
+    legend.title      = element_text(size = 11, face = "bold"),
+    legend.text       = element_text(size = 10),
+    legend.spacing.y  = unit(0.3, "cm"),
+    plot.title        = element_text(size = 16, face = "bold", margin = margin(b = 4)),
+    plot.subtitle     = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption      = element_text(size = 9, color = "grey30", margin = margin(t = 10)),
+    plot.margin       = margin(12, 12, 12, 12),
+    plot.background   = element_rect(fill = "white", color = NA)
+  )
+
+# ==== Regions cross-reference map (FQHC + deserts + maternal mortality) ====
+
+
+norm_parish <- function(x) {
+  x %>%
+    str_to_upper() %>%
+    str_squish() %>%
+    str_replace_all("^SAINT\\s+", "ST ") %>%
+    str_replace_all("^ST\\.?\\s*", "ST ") %>%
+    str_replace_all("[^A-Z0-9]", "")
+}
+
+# === Build LDH region ===
+
+region_lookup <- tribble(
+  ~region, ~parish,
+  1, "JEFFERSON", 1, "ORLEANS", 1, "PLAQUEMINES", 1, "ST. BERNARD",
+  2, "ASCENSION", 2, "EAST BATON ROUGE", 2, "EAST FELICIANA", 2, "IBERVILLE", 2, "POINTE COUPEE", 2, "WEST BATON ROUGE", 2, "WEST FELICIANA",
+  3, "ASSUMPTION", 3, "LAFOURCHE", 3, "ST. CHARLES", 3, "ST. JAMES", 3, "ST. JOHN THE BAPTIST", 3, "TERREBONNE",
+  4, "ACADIA", 4, "EVANGELINE", 4, "IBERIA", 4, "LAFAYETTE", 4, "ST. LANDRY", 4, "ST. MARTIN", 4, "VERMILION",
+  5, "ALLEN", 5, "BEAUREGARD", 5, "CALCASIEU", 5, "CAMERON", 5, "JEFFERSON DAVIS",
+  6, "AVOYELLES", 6, "CATAHOULA", 6, "CONCORDIA", 6, "GRANT", 6, "LASALLE", 6, "RAPIDES", 6, "VERNON", 6, "WINN",
+  7, "BIENVILLE", 7, "BOSSIER", 7, "CADDO", 7, "CLAIBORNE", 7, "DESOTO", 7, "NATCHITOCHES", 7, "RED RIVER", 7, "SABINE", 7, "WEBSTER",
+  8, "CALDWELL", 8, "EAST CARROLL", 8, "FRANKLIN", 8, "JACKSON", 8, "LINCOLN", 8, "MADISON", 8, "MOREHOUSE", 8, "OUACHITA", 8, "RICHLAND", 8, "TENSAS", 8, "UNION", 8, "WEST CARROLL",
+  9, "LIVINGSTON", 9, "ST. HELENA", 9, "ST. TAMMANY", 9, "TANGIPAHOA", 9, "WASHINGTON"
+)
+
+# Fix 1: use NAME (from TIGER) not parish.x (artifact of old broken join)
+la_parishes_mod_fix <- la_parishes_mod |>
+  mutate(parish = str_to_upper(str_squish(NAME)))
+
+la_parishes_mod_fix2 <- la_parishes_mod_fix %>%
+  mutate(parish_key = norm_parish(parish))
+
+region_lookup_fix <- region_lookup |>
+  mutate(parish = str_to_upper(str_squish(parish)))
+
+region_lookup_fix2 <- region_lookup_fix %>%
+  mutate(parish_key = norm_parish(parish)) %>%
+  add_row(
+    parish     = "ST. MARY",
+    parish_key = norm_parish("ST. MARY"),
+    region     = 3
+  )
+
+# Fix 2: build la_regions in 4326 to match OSM tile requirement
+la_regions <- la_parishes_mod_fix2 %>%
+  st_transform(4326) %>%
+  left_join(region_lookup_fix2 %>% select(parish_key, region), by = "parish_key") %>%
+  group_by(region) %>%
+  summarise(geometry = st_union(geometry), .groups = "drop")
+
+# QA: confirm no unmatched parishes
+unmatched_check <- la_parishes_mod_fix2 %>%
+  st_drop_geometry() %>%
+  left_join(region_lookup_fix2 %>% select(parish_key, region), by = "parish_key") %>%
+  filter(is.na(region)) %>%
+  distinct(parish)
+
+if (nrow(unmatched_check) > 0) {
+  cat("WARNING: unmatched parishes:\n")
+  print(unmatched_check)
+} else {
+  cat("Parish-region join: all matched ✓\n")
+}
+
+# CRS check
+if (st_crs(fqhc_pts) != st_crs(la_regions)) {
+  cat("Reprojecting fqhc_pts to match la_regions\n")
+  fqhc_pts <- st_transform(fqhc_pts, st_crs(la_regions))
+}
+
+# Reproject explicitly for the region join/map block
+fqhc_pts_4326 <- st_transform(fqhc_pts, 4326)
+
+# (a) FQHC sites per region
+fqhc_by_region <- st_join(fqhc_pts_4326, la_regions, join = st_within) |>
+  st_drop_geometry() |>
+  count(region, name = "fqhc_sites")
+
+# (b) access category counts per region
+access_by_region <- la_parishes |>
+  st_drop_geometry() |>
+  transmute(
+    parish = str_to_upper(str_squish(NAME)),
+    parish_key = norm_parish(parish)
+  ) |>
+  left_join(
+    mod_proper |>
+      transmute(
+        parish,
+        parish_key = norm_parish(parish),
+        mod_proper_cat
+      ),
+    by = "parish_key"
+  ) |>
+  left_join(
+    region_lookup_fix2 |>
+      select(parish_key, region),
+    by = "parish_key"
+  ) |>
+  group_by(region) |>
+  summarise(
+    n_parishes = n(),
+    n_desert   = sum(mod_proper_cat == "Maternity Care Desert",    na.rm = TRUE),
+    n_full     = sum(mod_proper_cat == "Access to Maternity Care", na.rm = TRUE),
+    n_moderate = sum(mod_proper_cat == "Moderate Access to Care",  na.rm = TRUE),
+    n_low      = sum(mod_proper_cat == "Low Access to Care",       na.rm = TRUE),
+    .groups    = "drop"
+  )
+
+# (c) LDH Region Pregnancy-Associated Mortality (2017–2019 report, Table X)
+mmr_region <- tibble(
+  region           = 1:9,
+  pamr_2017_2019   = c(100.8, 110.0, 141.6,  74.0, 92.9, 83.5, 84.3,  99.7, 128.2),
+  deaths_2017_2019 = c(   34,    29,    21,    18,   12,   10,   17,    13,    28)
+)
+
+region_map_df <- la_regions |>
+  left_join(fqhc_by_region,  by = "region") |>
+  mutate(fqhc_sites = tidyr::replace_na(fqhc_sites, 0)) |>
+  left_join(access_by_region, by = "region") |>
+  left_join(mmr_region,       by = "region")
+
+# Fix 4: use st_point_on_surface for label anchors (more reliable than centroid
+
+region_names <- tibble::tibble(
+  region = 1:9,
+  region_name = c("New Orleans", "Baton Rouge", "Houma", "Lafayette",
+                  "Lake Charles", "Alexandria", "Shreveport", "Monroe", "Hammond/Slidell")
+)
+
+# for coastal/irregular Louisiana regions)
+region_anchor <- region_map_df %>%
+  st_point_on_surface()
+
+region_labels <- region_anchor %>%
+  bind_cols(
+    st_coordinates(region_anchor) %>%
+      as.data.frame() %>%
+      rename(label_x = X, label_y = Y)
+  ) %>%
+  st_drop_geometry() %>%
+  left_join(region_names, by = "region") %>%
+  mutate(label = paste0(
+    "R", region, " — ", region_name,
+    "\nFQHC: ", fqhc_sites,
+    "\nDeserts: ", n_desert, "/", n_parishes,
+    "\nPAMR: ", round(pamr_2017_2019, 1)
+  ))
+
+
+# Bounding box
+la_bbox_r <- st_bbox(la_regions)
+
+# ==== Plot ====
+ggplot() +
+  
+  # OSM basemap
+  annotation_map_tile(type = "osm", zoom = 7, alpha = 0.55) +
+  
+  annotation_north_arrow(
+    location = "tl",          # top-left; options: "tl", "tr", "bl", "br"
+    which_north = "true",
+    height = unit(1, "cm"),
+    width  = unit(1, "cm"),
+    style  = north_arrow_fancy_orienteering()  # options below
+  ) +
+  
+  # Region choropleth — PAMR fill
+  geom_sf(
+    data = region_map_df,
+    aes(fill = pamr_2017_2019),
+    color = "white", linewidth = 0.5,
+    alpha = 0.82
+  ) +
+  
+  # Region labels
+  geom_label(
+    data = region_labels,
+    aes(x = label_x, y = label_y, label = label),
+    size = 2.6,
+    fontface = "bold",
+    label.size = 0,
+    label.padding = unit(0.18, "lines"),
+    fill = "white",
+    alpha = 0.75,
+    lineheight = 0.95
+  ) +
+  
+  scale_fill_distiller(
+    palette  = "YlOrRd",
+    direction = 1,
+    name     = "PAMR per 100,000\nlive births\n(2017–2019)",
+    labels   = scales::label_number(accuracy = 0.1)
+  ) +
+  
+  coord_sf(
+    datum = NA,
+    xlim  = c(la_bbox_r["xmin"] - 1.0, la_bbox_r["xmax"] + 0.5),
+    ylim  = c(la_bbox_r["ymin"] - 0.5, la_bbox_r["ymax"] + 0.5),
+    crs   = 4326
+  ) +
+  
+  labs(
+    title = "FQHC Sites, Updated Maternity Access, and PAMR by LDH Region",
+    subtitle = "Region labels show FQHC site counts, updated access-category counts, and 2017–2019 PAMR.",
+    caption = paste0(
+      "Access categories reflect the updated parish framework built from LDH Feb 2026 hospitals, ",
+      "NPPES Feb 2026 clinicians, and ACS 2024 uninsured rates.\n",
+      "PAMR values are LDH regional pregnancy-associated mortality ratios for 2017–2019."
+    )
+  ) +
+  
+  theme_void(base_size = 12) +
+  theme(
+    legend.position  = "right",
+    legend.title     = element_text(size = 10, face = "bold"),
+    legend.text      = element_text(size = 9),
+    plot.title       = element_text(size = 14, face = "bold", margin = margin(b = 4)),
+    plot.subtitle    = element_text(size = 10, margin = margin(b = 10)),
+    plot.caption     = element_text(size = 8, color = "grey30", margin = margin(t = 10)),
+    plot.margin      = margin(12, 12, 12, 12),
+    plot.background  = element_rect(fill = "white", color = NA)
+  )
+
+
+# ---------- 4) Combine + compute MMR ----------
+df <- mod_proper |>
+  select(parish, parish_geoid, mod_proper_cat) |>
+  mutate(parish_fips = parish_geoid) |>
+  left_join(deaths_18_23, by = "parish_fips") |>
+  left_join(
+    births_18_23 |> rename(parish = parish_name),
+    by = "parish"
+  ) |>
+  mutate(
+    mmr_2018_2023 = ifelse(
+      publish_ok & !is.na(births_2018_2023) & births_2018_2023 > 0,
+      (deaths_num / births_2018_2023) * 100000,
+      NA_real_)
+  )
+
+# ---------- 5) Top lists (as available; suppressed counties will be excluded) ----------
+top_full <- df |>
+  filter(mod_proper_cat == "Access to Maternity Care") |>
+  arrange(desc(mmr_2018_2023)) |>
+  select(parish, mod_proper_cat, deaths_num, births_2018_2023, mmr_2018_2023)
+
+top_desert <- df |>
+  filter(mod_proper_cat == "Maternity Care Desert") |>
+  arrange(desc(mmr_2018_2023)) |>
+  select(parish, mod_proper_cat, deaths_num, births_2018_2023, mmr_2018_2023)
+
+write_csv(top_full,   "top_full_access_mmr_2018_2023.csv")
+write_csv(top_desert, "top_desert_mmr_2018_2023.csv")
+
+# ---------- 6) Pooled comparison ----------
+births_by_group <- mod_proper |>
+  left_join(
+    births_18_23 |> rename(parish = parish_name),
+    by = "parish"
+  ) |>
+  filter(mod_proper_cat %in% c("Access to Maternity Care", "Maternity Care Desert")) |>
+  group_by(mod_proper_cat) |>
+  summarise(births = sum(births_2018_2023, na.rm = TRUE), .groups = "drop")
+
+# NOTE:
+# These pooled death counts are manual summary inputs.
+# They are NOT derived from the parish-level WONDER file in this script,
+# because parish suppression prevents exact reconstruction from current inputs.
+pooled_death_inputs <- tibble::tribble(
+  ~mod_proper_cat,              ~deaths,
+  "Access to Maternity Care",   127,
+  "Maternity Care Desert",      14
+)
+
+pooled <- births_by_group |>
+  left_join(pooled_death_inputs, by = "mod_proper_cat") |>
+  mutate(
+    pooled_mmr = deaths / births * 100000,
+    reliability_flag = if_else(deaths < 20, "Unreliable (<20 deaths)", "OK")
+  )
+
+write_csv(pooled, "pooled_full_vs_desert_mmr_2018_2023.csv")
+
+# ---------- 7) MMR by Parish ----------
+mmr_parish <- df |>
+  select(parish, mod_proper_cat, births_2018_2023, deaths_num,
+         deaths_cat_analysis, publish_ok, mmr_2018_2023) |>
+  arrange(desc(mmr_2018_2023))
+
+write_csv(mmr_parish, "mmr_parish_2018_2023.csv")
 
 # =============================================================================
 # Side-by-side comparison: MOD classification vs Our Triage Framework
@@ -4001,10 +3914,9 @@ p_comparison <- p_mod + p_ours +
     title   = "Louisiana Maternity Care Access: MOD Classification vs Updated Triage Framework",
     caption = paste0(
       "Left: March of Dimes PeriStats 2024 classification using AHA 2022 hospital data.\n",
-      "Right: Updated classification using LDH February 2026 hospital list (45 active birthing hospitals), ",
-      "OSRM road network routing weighted by ACS 2024 births, and NPPES February 2026 independent provider counts.\n",
-      "Key differences: 7 parishes reclassified as deserts under updated 2026 data",
-      "(5 previously classified as full access by MOD, 1 moderate, 1 low access).",
+      "Right: Updated parish classification using LDH February 2026 birthing hospitals, ",
+      "NPPES February 2026 independent clinicians, and ACS 2024 uninsured rates.\n",
+      "This figure is shown for comparison only; reclassification patterns depend on the updated hospital, provider, and insurance framework.\n",
       "© OpenStreetMap contributors."
     ),
     theme = theme(
@@ -4108,6 +4020,7 @@ comparison_table |>
 # Join both classifications to spatial data
 map_proper_df <- la_parishes |>
   st_transform(4326) |>
+  mutate(parish_key = norm_parish(NAME)) |>
   left_join(
     mod |>
       mutate(parish_fips5 = case_when(
@@ -4119,8 +4032,10 @@ map_proper_df <- la_parishes |>
     by = c("GEOID" = "parish_fips5")
   ) |>
   left_join(
-    mod_proper |> select(parish, mod_proper_cat),
-    by = "parish"
+    mod_proper |>
+      mutate(parish_key = norm_parish(parish)) |>
+      select(parish_key, mod_proper_cat),
+    by = "parish_key"
   ) |>
   mutate(
     mod_cat = fct_relevel(mod_cat,
@@ -4331,15 +4246,14 @@ p_proper_v3 <- p_left_proper + p_right_proper +
   plot_annotation(
     title   = "Louisiana Maternity Care Access: March of Dimes (2024) vs Updated Analysis (2026)",
     caption = paste0(
-      "Both maps apply the same MOD three-dimension classification: ",
-      "(1) hospital/birth center count, (2) obstetric clinician ratio vs 60/10,000 births threshold, ",
+      "Both maps use the same three dimensions: ",
+      "(1) hospital count, (2) obstetric clinician ratio vs 60 per 10,000 births, ",
       "(3) uninsured rate vs 10% threshold.\n",
       "Desert = 0 hospitals AND 0 clinicians. ",
-      "Full access = 2+ hospitals OR ≥60 clinicians per 10,000 births (and <10% uninsured). ",
-      "Moderate = full access met but high uninsured, or one low-access condition. ",
-      "Low = two or more low-access conditions.\n",
-      "Key differences: 26 desert parishes (vs MOD's 23) reflecting hospital closures since 2022. ",
-      "10 fewer full-access parishes reflecting current provider counts and 2024 uninsured rates.\n",
+      "Full access = 2+ hospitals AND ≥60 clinicians per 10,000 births, with uninsured rate <10%. ",
+      "Moderate access = either full supply with high uninsured burden, or mixed supply conditions that do not meet the low-access threshold. ",
+      "Low access = not full access and at least two low-access conditions are present.\n",
+      "Key differences reflect updated hospital availability, current clinician counts, and 2024 uninsured rates.\n",
       "Provider data: NPPES February 2026 bulk file, independent obstetric clinicians only (excludes residents/trainees). ",
       "Hospital data: LDH OB facility list February 2026. ",
       "Insurance: ACS 2024 5-year estimates. © OpenStreetMap contributors."
@@ -7854,19 +7768,23 @@ write_csv(
 
 cat("Saved: dee_region_answer_sheet.csv\n")
 
-cat("Concordia (R6) and LaSalle (R6) are classified as Hidden Gap\n")
-cat("rather than Desert because they have 1 registered OB provider each.\n")
-cat("However Concordia's drive time (91 min) and LaSalle's (70 min) mean\n")
-cat("residents have no realistic access. Treat as functionally equivalent\n")
-cat("to deserts for policy purposes.\n")
+cat("\nNOTE FOR DEE'S DOCUMENT:\n")
+cat("Concordia (R6) and LaSalle (R6) are classified as Crisis by the triage\n")
+cat("framework — both MOD deserts with 91 and 70 min drives respectively.\n")
+cat("Catahoula and Madison are classified as Crisis via the zero-provider\n")
+cat("override despite MOD's outdated full-access designation.\n")
+cat("Iberville (R2) is Moderate concern at 53 min — not functionally a desert.\n")
 
 
 # ==== Policy Brief Additions ====
 
 policy_table <- combined_access |>
+  mutate(parish_key = norm_parish(parish)) |>
   left_join(
-    mod_proper |> select(parish, hosp_count, pct_uninsured),
-    by = "parish"
+    mod_proper |>
+      mutate(parish_key = norm_parish(parish)) |>
+      select(parish_key, hosp_count, pct_uninsured),
+    by = "parish_key"
   ) |>
   transmute(
     parish,
@@ -7904,15 +7822,6 @@ read_csv("mod_proper_classification_by_parish.csv") |>
   select(parish, mod_cat, mod_proper_cat)
 
 
-read_csv("mod_proper_classification_by_parish.csv") |>
-  filter(mod_proper_cat == "Maternity Care Desert") |>
-  left_join(
-    mod |> mutate(parish = str_to_upper(str_squish(parish_name))) |>
-      select(parish, mod_cat = access_cat),
-    by = "parish"
-  ) |>
-  filter(mod_cat != "Maternity Care Desert") |>
-  select(parish, mod_cat, mod_proper_cat)
 
 # ==== Rquested Additions ====
 
